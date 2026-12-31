@@ -13,7 +13,8 @@ const MAX_STACK = 4000;
 const MAX_QUERY = 10000;       // GraphQL query text
 const MAX_RESPONSE = 20000;    // GraphQL response text
 const MAX_BODY_BYTES = 1024 * 1024;
-const SAVE_DELAY_MS = 300;
+const SAVE_DELAY_MS = 300;       // while the log is small
+const SAVE_DELAY_PER_MB = 600;   // ~5 s when the log is nearly full
 
 const EXTENSION_ORIGIN = chrome.runtime.getURL('').slice(0, -1);
 const LEVELS = new Set(['log', 'info', 'warn', 'error', 'debug']);
@@ -24,16 +25,51 @@ const LEVELS = new Set(['log', 'info', 'warn', 'error', 'debug']);
 
 const SENSITIVE_KEY = /pass(word|wd)?|secret|token|auth|session|^sid$|^sig$|signature|api[-_]?key|^key$|credential|jwt|cookie|^code$/i;
 
-function redactText(text) {
+// "code" is a login code in a URL, but in GraphQL it is usually an error code
+// (UPSTREAM_TIMEOUT) or a country or currency (IL, ILS). Only those readable
+// forms are shown; numbers and anything else may be a one-time code.
+function isReadableCode(value) {
+  return typeof value === 'string' && /^([A-Za-z]{1,3}(-[A-Za-z]{2})?|[A-Z]+(_[A-Z]+)+)$/.test(value);
+}
+
+function isSensitiveField(name, value) {
+  return SENSITIVE_KEY.test(name) && !(/^code$/i.test(name) && isReadableCode(value));
+}
+
+function redactCredentials(text) {
   return String(text)
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/-]+=*/gi, '$1 [redacted]')
-    .replace(/\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]{5,}/g, '[redacted-jwt]')
+    .replace(/\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]{5,}/g, '[redacted-jwt]');
+}
+
+function redactText(text) {
+  return redactCredentials(text)
     .replace(/((?:access_|refresh_|id_)?token|password|passwd|secret|api[-_]?key)(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi, '$1$2[redacted]');
 }
 
+// Masks literal values written straight into GraphQL query text, such as
+// login(password: "hunter2"). Variables ($password) and their type
+// declarations hold no secret, so they stay readable.
+function redactQuery(query) {
+  return redactCredentials(query).replace(
+    /(?<![$\w])(\w+)(\s*:\s*)("""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|-?\d[\w.+-]*|\[[^\]]*\])/g,
+    (match, name, colon, value) => isSensitiveField(name, value.replace(/^"|"$/g, '')) ? `${name}${colon}"[redacted]"` : match);
+}
+
+// GraphQL over GET puts the query and its variables in the URL.
+function redactParam(key, value) {
+  if (SENSITIVE_KEY.test(key)) return '[redacted]';
+  if (key === 'query') return redactQuery(value);
+  if (key === 'variables' || key === 'extensions') {
+    try { return JSON.stringify(redactJson(JSON.parse(value))); } catch { return redactText(value); }
+  }
+  return value;
+}
+
 function redactParams(params) {
-  for (const key of [...params.keys()]) {
-    if (SENSITIVE_KEY.test(key)) params.set(key, '[redacted]');
+  for (const [key, value] of [...params]) {
+    const safe = redactParam(key, value);
+    if (safe !== value) params.set(key, safe);
   }
 }
 
@@ -54,14 +90,17 @@ function redactUrl(raw) {
   }
 }
 
-function redactJson(value, depth = 0) {
+function redactJson(value, depth = 0, parent = '') {
   if (depth > 20) return '[too deep]';
   if (typeof value === 'string') return redactText(value);
-  if (Array.isArray(value)) return value.map(v => redactJson(v, depth + 1));
+  if (Array.isArray(value)) return value.map(v => redactJson(v, depth + 1, parent));
   if (value && typeof value === 'object') {
     const out = {};
+    // In { message, code } inside "errors", or in "extensions", it's an error code.
+    const isError = parent === 'extensions' || (parent === 'errors' && 'message' in value);
     for (const [k, v] of Object.entries(value)) {
-      out[k] = SENSITIVE_KEY.test(k) ? '[redacted]' : redactJson(v, depth + 1);
+      const errorCode = isError && k === 'code' && (typeof v === 'string' || typeof v === 'number');
+      out[k] = isSensitiveField(k, v) && !errorCode ? '[redacted]' : redactJson(v, depth + 1, k);
     }
     return out;
   }
@@ -78,6 +117,7 @@ function clip(text, max) {
 
 let log = emptyLog();
 let saveTimer = null;
+let saveDelay = SAVE_DELAY_MS;
 
 function emptyLog() {
   return { network: [], console: [] };
@@ -133,7 +173,15 @@ function prune() {
 
 function scheduleSave() {
   if (saveTimer) return;
-  saveTimer = setTimeout(save, SAVE_DELAY_MS);
+  saveTimer = setTimeout(save, saveDelay);
+}
+
+// Saves now if there are unsaved changes, for a view that is about to read.
+async function flushSave() {
+  await ready;
+  if (!saveTimer) return;
+  clearTimeout(saveTimer);
+  await save();
 }
 
 // What to give up, in order, when the log won't fit in storage.session's
@@ -169,6 +217,9 @@ async function save() {
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
       await chrome.storage.session.set({ log });
+      // Every save rewrites the whole log, so a bigger log is saved less often.
+      const mb = await chrome.storage.session.getBytesInUse('log') / (1024 * 1024);
+      saveDelay = Math.max(SAVE_DELAY_MS, mb * SAVE_DELAY_PER_MB);
       return;
     } catch (error) {
       const step = TRIM_STEPS[Math.min(attempt, TRIM_STEPS.length - 1)];
@@ -295,7 +346,7 @@ function parseGraphQL(url, method, requestBody) {
 
   return {
     operations: ops.length ? ops.map(o => o.operationName || o.fb_api_req_friendly_name || inferOperationName(o.query) || 'anonymous') : ['unknown'],
-    query: clip(ops.map(o => typeof o.query === 'string' ? o.query
+    query: clip(ops.map(o => typeof o.query === 'string' ? redactQuery(o.query)
       : persistedId(o) ? `[persisted query ${persistedId(o)}]` : '').join('\n\n'), MAX_QUERY),
     variables: ops.length === 1 ? redactJson(ops[0].variables ?? null)
       : ops.length ? redactJson(ops.map(o => o.variables ?? null)) : null,
@@ -446,11 +497,11 @@ function attachGraphQLResponse(data) {
   });
 }
 
-chrome.runtime.onMessage.addListener((message, sender) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object') return;
 
   if (message.type === 'console' && sender.tab && Array.isArray(message.entries)) {
-    const entries = message.entries.slice(0, 200).map(e => cleanConsoleEntry(e, sender)).filter(Boolean);
+    const entries = message.entries.slice(0, 500).map(e => cleanConsoleEntry(e, sender)).filter(Boolean);
     if (entries.length) mutate(l => l.console.push(...entries));
     return;
   }
@@ -468,6 +519,9 @@ chrome.runtime.onMessage.addListener((message, sender) => {
       } else {
         Object.assign(l, emptyLog());
       }
-    });
+    }).then(flushSave);
+  } else if (message.type === 'flush') {
+    flushSave().then(() => sendResponse(true));
+    return true; // sendResponse is called later
   }
 });
