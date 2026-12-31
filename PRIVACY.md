@@ -22,7 +22,7 @@ This can include personal or sensitive information if a website puts it in a URL
 
 ## How secrets are masked
 
-Before anything is stored, Blackbox masks values that look like secrets: URL parameters with names such as `token`, `password`, `key`, `secret`, `auth`, `session` or `code`; GraphQL fields and arguments with those names, in query text, variables and responses; and `Bearer`/`Basic` credentials and JWTs in console text. This is pattern matching and can miss things, so check an export before sharing it.
+Before anything is stored, Blackbox masks values that look like secrets: URL parameters with names such as `token`, `password`, `key`, `secret`, `auth`, `session` or `code`; GraphQL fields and arguments with those names, in query text, variables and responses (except error codes and short letter codes such as a currency); and `Bearer`/`Basic` credentials and JWTs in console text. This is pattern matching and can miss things, so check an export before sharing it.
 
 ## Where data is stored and for how long
 

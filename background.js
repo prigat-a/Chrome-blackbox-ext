@@ -25,6 +25,17 @@ const LEVELS = new Set(['log', 'info', 'warn', 'error', 'debug']);
 
 const SENSITIVE_KEY = /pass(word|wd)?|secret|token|auth|session|^sid$|^sig$|signature|api[-_]?key|^key$|credential|jwt|cookie|^code$/i;
 
+// "code" is a login code in a URL, but in GraphQL it is usually an error code
+// (UPSTREAM_TIMEOUT) or a country or currency (IL, ILS). Only those readable
+// forms are shown; numbers and anything else may be a one-time code.
+function isReadableCode(value) {
+  return typeof value === 'string' && /^([A-Za-z]{1,3}(-[A-Za-z]{2})?|[A-Z]+(_[A-Z]+)+)$/.test(value);
+}
+
+function isSensitiveField(name, value) {
+  return SENSITIVE_KEY.test(name) && !(/^code$/i.test(name) && isReadableCode(value));
+}
+
 function redactCredentials(text) {
   return String(text)
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/-]+=*/gi, '$1 [redacted]')
@@ -42,7 +53,7 @@ function redactText(text) {
 function redactQuery(query) {
   return redactCredentials(query).replace(
     /(?<![$\w])(\w+)(\s*:\s*)("""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|-?\d[\w.+-]*|\[[^\]]*\])/g,
-    (match, name, colon) => SENSITIVE_KEY.test(name) ? `${name}${colon}"[redacted]"` : match);
+    (match, name, colon, value) => isSensitiveField(name, value.replace(/^"|"$/g, '')) ? `${name}${colon}"[redacted]"` : match);
 }
 
 // GraphQL over GET puts the query and its variables in the URL.
@@ -79,14 +90,17 @@ function redactUrl(raw) {
   }
 }
 
-function redactJson(value, depth = 0) {
+function redactJson(value, depth = 0, parent = '') {
   if (depth > 20) return '[too deep]';
   if (typeof value === 'string') return redactText(value);
-  if (Array.isArray(value)) return value.map(v => redactJson(v, depth + 1));
+  if (Array.isArray(value)) return value.map(v => redactJson(v, depth + 1, parent));
   if (value && typeof value === 'object') {
     const out = {};
+    // In { message, code } inside "errors", or in "extensions", it's an error code.
+    const isError = parent === 'extensions' || (parent === 'errors' && 'message' in value);
     for (const [k, v] of Object.entries(value)) {
-      out[k] = SENSITIVE_KEY.test(k) ? '[redacted]' : redactJson(v, depth + 1);
+      const errorCode = isError && k === 'code' && (typeof v === 'string' || typeof v === 'number');
+      out[k] = isSensitiveField(k, v) && !errorCode ? '[redacted]' : redactJson(v, depth + 1, k);
     }
     return out;
   }
