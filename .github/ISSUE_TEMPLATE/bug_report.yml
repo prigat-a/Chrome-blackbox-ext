@@ -1,0 +1,37 @@
+name: Bug report
+description: Something wasn't recorded, or was recorded wrong
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: "**Found a secret that wasn't masked?** Please report it privately via Security → Report a vulnerability, and don't paste real tokens here."
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: input
+    id: chrome
+    attributes:
+      label: Chrome version
+      placeholder: "chrome://version"
+    validations:
+      required: true
+  - type: input
+    id: ext
+    attributes:
+      label: Blackbox version
+      placeholder: "1.1.0 (from chrome://extensions)"
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where did you look?
+      options: [Toolbar popup, DevTools panel, Downloaded JSON]
+      multiple: true
