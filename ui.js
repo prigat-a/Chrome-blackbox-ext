@@ -201,7 +201,16 @@ function queueRender() {
 
 // --- actions ---------------------------------------------------------------
 
-function download() {
+// The service worker saves a large log only every few seconds. Ask it to save
+// first, so what we read is up to date.
+async function loadLog() {
+  await chrome.runtime.sendMessage({ type: 'flush' }).catch(() => {});
+  const { log } = await chrome.storage.session.get('log');
+  if (log) state.log = log;
+}
+
+async function download() {
+  await loadLog();
   const data = currentData();
   const payload = {
     exportedAt: new Date().toISOString(),
@@ -261,8 +270,7 @@ async function init() {
     }
   });
 
-  const { log } = await chrome.storage.session.get('log');
-  if (log) state.log = log;
+  await loadLog();
   render();
   updateSize();
 }

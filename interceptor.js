@@ -1,11 +1,14 @@
 // Runs in the page's own JavaScript world ("world": "MAIN" in the manifest), so
 // it can wrap the page's console even on sites whose CSP blocks inline scripts.
-// It has no extension APIs: it hands entries to relay.js with postMessage.
+// It has no extension APIs: it hands entries to relay.js with a DOM event. Events
+// are delivered synchronously, so an entry gets out even if the page's very next
+// statement freezes the tab. (postMessage would wait for the page to go idle.)
 (() => {
   const SOURCE = '__BLACKBOX__';
   const MAX_ARG = 2000;
   // Keep our own references so a page that later replaces these can't break us.
-  const post = window.postMessage.bind(window);
+  const dispatch = window.dispatchEvent.bind(window);
+  const Event = window.CustomEvent;
   const stringifyJSON = JSON.stringify;
   const now = Date.now;
 
@@ -65,7 +68,7 @@
     if (sending) return; // a console call made while serialising (e.g. a getter)
     sending = true;
     try {
-      post({ source: SOURCE, level, ts: now(), messages, stack: stack || null }, '*');
+      dispatch(new Event(SOURCE, { detail: { level, ts: now(), messages, stack: stack || null } }));
     } catch {
       // Ignore: never let recording break the page.
     } finally {

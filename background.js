@@ -13,7 +13,8 @@ const MAX_STACK = 4000;
 const MAX_QUERY = 10000;       // GraphQL query text
 const MAX_RESPONSE = 20000;    // GraphQL response text
 const MAX_BODY_BYTES = 1024 * 1024;
-const SAVE_DELAY_MS = 300;
+const SAVE_DELAY_MS = 300;       // while the log is small
+const SAVE_DELAY_PER_MB = 600;   // ~5 s when the log is nearly full
 
 const EXTENSION_ORIGIN = chrome.runtime.getURL('').slice(0, -1);
 const LEVELS = new Set(['log', 'info', 'warn', 'error', 'debug']);
@@ -24,16 +25,40 @@ const LEVELS = new Set(['log', 'info', 'warn', 'error', 'debug']);
 
 const SENSITIVE_KEY = /pass(word|wd)?|secret|token|auth|session|^sid$|^sig$|signature|api[-_]?key|^key$|credential|jwt|cookie|^code$/i;
 
-function redactText(text) {
+function redactCredentials(text) {
   return String(text)
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/-]+=*/gi, '$1 [redacted]')
-    .replace(/\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]{5,}/g, '[redacted-jwt]')
+    .replace(/\beyJ[\w-]{5,}\.[\w-]{5,}\.[\w-]{5,}/g, '[redacted-jwt]');
+}
+
+function redactText(text) {
+  return redactCredentials(text)
     .replace(/((?:access_|refresh_|id_)?token|password|passwd|secret|api[-_]?key)(["']?\s*[:=]\s*["']?)[^\s"'&,;}]+/gi, '$1$2[redacted]');
 }
 
+// Masks literal values written straight into GraphQL query text, such as
+// login(password: "hunter2"). Variables ($password) and their type
+// declarations hold no secret, so they stay readable.
+function redactQuery(query) {
+  return redactCredentials(query).replace(
+    /(?<![$\w])(\w+)(\s*:\s*)("""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"|-?\d[\w.+-]*|\[[^\]]*\])/g,
+    (match, name, colon) => SENSITIVE_KEY.test(name) ? `${name}${colon}"[redacted]"` : match);
+}
+
+// GraphQL over GET puts the query and its variables in the URL.
+function redactParam(key, value) {
+  if (SENSITIVE_KEY.test(key)) return '[redacted]';
+  if (key === 'query') return redactQuery(value);
+  if (key === 'variables' || key === 'extensions') {
+    try { return JSON.stringify(redactJson(JSON.parse(value))); } catch { return redactText(value); }
+  }
+  return value;
+}
+
 function redactParams(params) {
-  for (const key of [...params.keys()]) {
-    if (SENSITIVE_KEY.test(key)) params.set(key, '[redacted]');
+  for (const [key, value] of [...params]) {
+    const safe = redactParam(key, value);
+    if (safe !== value) params.set(key, safe);
   }
 }
 
@@ -78,6 +103,7 @@ function clip(text, max) {
 
 let log = emptyLog();
 let saveTimer = null;
+let saveDelay = SAVE_DELAY_MS;
 
 function emptyLog() {
   return { network: [], console: [] };
@@ -133,7 +159,15 @@ function prune() {
 
 function scheduleSave() {
   if (saveTimer) return;
-  saveTimer = setTimeout(save, SAVE_DELAY_MS);
+  saveTimer = setTimeout(save, saveDelay);
+}
+
+// Saves now if there are unsaved changes, for a view that is about to read.
+async function flushSave() {
+  await ready;
+  if (!saveTimer) return;
+  clearTimeout(saveTimer);
+  await save();
 }
 
 // What to give up, in order, when the log won't fit in storage.session's
@@ -169,6 +203,9 @@ async function save() {
   for (let attempt = 0; attempt < 10; attempt++) {
     try {
       await chrome.storage.session.set({ log });
+      // Every save rewrites the whole log, so a bigger log is saved less often.
+      const mb = await chrome.storage.session.getBytesInUse('log') / (1024 * 1024);
+      saveDelay = Math.max(SAVE_DELAY_MS, mb * SAVE_DELAY_PER_MB);
       return;
     } catch (error) {
       const step = TRIM_STEPS[Math.min(attempt, TRIM_STEPS.length - 1)];
@@ -295,7 +332,7 @@ function parseGraphQL(url, method, requestBody) {
 
   return {
     operations: ops.length ? ops.map(o => o.operationName || o.fb_api_req_friendly_name || inferOperationName(o.query) || 'anonymous') : ['unknown'],
-    query: clip(ops.map(o => typeof o.query === 'string' ? o.query
+    query: clip(ops.map(o => typeof o.query === 'string' ? redactQuery(o.query)
       : persistedId(o) ? `[persisted query ${persistedId(o)}]` : '').join('\n\n'), MAX_QUERY),
     variables: ops.length === 1 ? redactJson(ops[0].variables ?? null)
       : ops.length ? redactJson(ops.map(o => o.variables ?? null)) : null,
@@ -446,11 +483,11 @@ function attachGraphQLResponse(data) {
   });
 }
 
-chrome.runtime.onMessage.addListener((message, sender) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== 'object') return;
 
   if (message.type === 'console' && sender.tab && Array.isArray(message.entries)) {
-    const entries = message.entries.slice(0, 200).map(e => cleanConsoleEntry(e, sender)).filter(Boolean);
+    const entries = message.entries.slice(0, 500).map(e => cleanConsoleEntry(e, sender)).filter(Boolean);
     if (entries.length) mutate(l => l.console.push(...entries));
     return;
   }
@@ -468,6 +505,9 @@ chrome.runtime.onMessage.addListener((message, sender) => {
       } else {
         Object.assign(l, emptyLog());
       }
-    });
+    }).then(flushSave);
+  } else if (message.type === 'flush') {
+    flushSave().then(() => sendResponse(true));
+    return true; // sendResponse is called later
   }
 });
