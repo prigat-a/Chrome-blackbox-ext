@@ -1,16 +1,33 @@
 # Blackbox
 
-A flight recorder for Chrome. Blackbox keeps a rolling record of the last 15 minutes of network requests, GraphQL operations and console output in every tab, so when something breaks you already have the evidence.
+A Chrome extension that keeps the last 15 minutes of network requests, GraphQL calls and console logs for every tab, so when something breaks you already have the evidence.
+
+![Blackbox popup showing recorded GraphQL calls with query, variables and an error response](store/screenshot-1-graphql.png)
+
+<sub>Screenshots show the real extension UI on sample data.</sub>
+
+## Why this exists
+
+When something breaks and DevTools wasn't open, the failing request and the console error are often gone by the time you look. Blackbox records quietly in the background, in memory only, so you can look back at what just happened, or download it as JSON and attach it to a bug report.
 
 > **Disclaimer: I'm a vibecoder, not a professional developer.** This extension was built with the help of AI tools and has not been professionally reviewed or audited. It is provided as-is, without any warranty (see [LICENSE](LICENSE)). **If you use it, you do so at your own risk and are responsible for any consequences**, including for any sensitive data it records from the pages you visit. Redaction of secrets is best-effort and can miss things, so check an export before you share it.
 
-## Install
+## Quick start
+
+```bash
+git clone https://github.com/prigat-a/Chrome-blackbox-ext.git
+```
 
 1. Open `chrome://extensions` and turn on **Developer mode**.
-2. Click **Load unpacked** and choose this folder.
+2. Click **Load unpacked** and choose the `Chrome-blackbox-ext` folder.
 3. Reload any tabs that were open before installing.
+4. Use a site as normal. When something goes wrong, click the Blackbox toolbar icon, or open DevTools → **Blackbox**.
 
 Requires Chrome 111 or later.
+
+| Network | Console |
+|---|---|
+| ![Network tab](store/screenshot-2-network.png) | ![Console tab](store/screenshot-3-console.png) |
 
 ## Use
 
@@ -52,3 +69,11 @@ Requires Chrome 111 or later.
 | `ui.js`, `ui.css` | The view shared by `popup.html` and `panel.html` |
 | `icons/` | Extension icons; `icon.svg` is the source |
 | `store/`, `scripts/`, `PRIVACY.md` | Chrome Web Store assets and tooling (not part of the extension package) |
+
+## Contributing
+
+Bug reports and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md). If you find that Blackbox records a secret it should have masked, please report it privately through [GitHub security advisories](https://github.com/prigat-a/Chrome-blackbox-ext/security/advisories/new) rather than in a public issue.
+
+## License
+
+[MIT](LICENSE)
